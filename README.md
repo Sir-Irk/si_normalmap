@@ -10,7 +10,7 @@ A small normal map generator in a single C header. Give it an image or a height 
 - Works from color images, or from float heights for 16 bit and generated height maps
 - Gaussian blur to smooth out noise or bring out larger shapes
 - Wrapping edges for textures that tile
-- Layers fine and broad detail by combining normal maps
+- Layers fine and broad detail by blending normal maps
 - Uses SSE2 or AVX2 on x86, with a scalar fallback everywhere else
 
 ## Basic use
@@ -66,23 +66,24 @@ Start from `sinm_default_options()` and change what you need, or pass `NULL` to 
 
 ## Layering detail
 
-A small blur keeps fine detail and a large one picks up the overall shape. Make one of each and combine them:
+A small blur keeps fine detail and a large one picks up the overall shape. Make one of each and blend them:
 
 ```C
 sinm_options options = sinm_default_options();
 options.edge = sinm_edge_wrap;
 
-options.scale = 2.0f;
+options.scale = 1.0f;
 options.blurRadius = 1.0f;
 uint32_t *fine = sinm_normal_map(pixels, w, h, &options);
 
-options.scale = 3.0f;
+options.scale = 1.5f;
 options.blurRadius = 8.0f;
 uint32_t *broad = sinm_normal_map(pixels, w, h, &options);
 
-uint32_t *normals = sinm_composite(fine, broad, w, h);
-sinm_normalize(normals, w, h, 1.0f, 0);
+uint32_t *normals = sinm_blend_normal_maps(fine, broad, w, h);
 ```
+
+The blend keeps the full strength of both maps. `sinm_composite` averages them instead, which flattens the result.
 
 The full program is in [examples/example.c](examples/example.c). It turns this brick texture (from opengameart.org) into this normal map:
 

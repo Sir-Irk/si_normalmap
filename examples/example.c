@@ -21,26 +21,25 @@ main(void)
     assert(pixels);
 
     printf("Generating normal map...\n");
-    // Make 2 normal maps at different blur radii and strength and composite them
+    // Make 2 normal maps at different blur radii and strength and blend them
     // together.
     sinm_options options = sinm_default_options();
     options.edge = sinm_edge_wrap; // The texture tiles
-    options.scale = 2.0f;
+    options.scale = 1.0f;
     options.blurRadius = 1.0f;
     uint32_t *nm0 = sinm_normal_map(pixels, x, y, &options);
 
-    options.scale = 3.0f;
+    options.scale = 1.5f;
     options.blurRadius = 8.0f;
     uint32_t *nm1 = sinm_normal_map(pixels, x, y, &options);
 
-    uint32_t *composite = sinm_composite(nm0, nm1, x, y);
-    sinm_normalize(composite, x, y, 1.0f, 0);
+    uint32_t *blended = sinm_blend_normal_maps(nm0, nm1, x, y);
 
     printf("Writing to file normal.png...\n");
-    stbi_write_png("normal.png", x, y, 4, composite, 0);
+    stbi_write_png("normal.png", x, y, 4, blended, 0);
 
     free(nm0);
     free(nm1);
-    free(composite);
+    free(blended);
     free(pixels);
 }

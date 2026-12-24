@@ -23,6 +23,8 @@
  *     #define SINM_MALLOC(size) and SINM_FREE(ptr) to replace malloc and free
  *
  * Changelog:
+ *     2.1 Only adds to 2.0. Existing calls give the same output.
+ *         Added sinm_blend_normal_maps, which layers two normal maps without flattening them like sinm_composite does.
  *     2.0 Options moved into a struct. Heights are floats, so blurred slopes are smooth instead of stepped.
  *         These old calls fail to compile or link until they are updated:
  *
@@ -53,7 +55,7 @@
 
 // A new major version can break existing code. A new minor version only adds to it.
 #define SINM_VERSION_MAJOR 2
-#define SINM_VERSION_MINOR 0
+#define SINM_VERSION_MINOR 1
 
 #include <assert.h>
 #include <math.h>
@@ -144,9 +146,19 @@ sinm_normalize(uint32_t *in, int32_t w, int32_t h, float scale, int flipY);
 // "flipY" inverts the green channel when non-zero
 
 SINM_DEF uint32_t *
+sinm_blend_normal_maps(const uint32_t *in1, const uint32_t *in2, int32_t w, int32_t h);
+// Layers two normal maps, such as fine and broad detail, and keeps the full strength of both. The result is the same as
+// adding the heights that the maps came from, and does not need normalizing. Both maps must use the same "flipY"
+// Returns the result in a newly allocated buffer, or NULL if out of memory or the size is not positive
+
+SINM_DEF void
+sinm_blend_normal_maps_buffer(const uint32_t *in1, const uint32_t *in2, uint32_t *out, int32_t w, int32_t h);
+// Same as sinm_blend_normal_maps but uses a pre-allocated buffer for the result, which can be the same as either input
+
+SINM_DEF uint32_t *
 sinm_composite(const uint32_t *in1, const uint32_t *in2, int32_t w, int32_t h);
 // combine two images by averaging their color values. Returns the result in a newly allocated buffer,
-// or NULL if out of memory
+// or NULL if out of memory. This flattens normal maps, so use sinm_blend_normal_maps for those
 
 SINM_DEF void
 sinm_composite_buffer(const uint32_t *in1, const uint32_t *in2, uint32_t *out, int32_t w, int32_t h);
@@ -259,6 +271,7 @@ static sinm__inline __m128i sinm__sse2_min_epi32(__m128i a, __m128i b) {
 #define simd__add_ps(a, b) simd_prefix_float(add_ps(a, b))
 #define simd__sub_ps(a, b) simd_prefix_float(sub_ps(a, b))
 #define simd__mul_ps(a, b) simd_prefix_float(mul_ps(a, b))
+#define simd__max_ps(a, b) simd_prefix_float(max_ps(a, b))
 #define simd__sqrt_ps(a) simd_prefix_float(sqrt_ps(a))
 #define simd__cmp_ps(a, b, c) simd_prefix_float(cmp_ps(a, b, c))
 #define simd__div_ps(a, b) simd_prefix_float(div_ps(a, b))
@@ -773,6 +786,78 @@ sinm_normalize(uint32_t *in, int32_t w, int32_t h, float scale, int flipY)
 #else
     sinm__normalize(in, w, h, scale, flipY);
 #endif
+}
+
+// Adds the slopes of two normals, which is the same as adding the heights they came from. The slopes of a normal are
+// x / z and y / z. Multiplying the sum with both z values gives the same direction without dividing.
+static void
+sinm__blend_normals_row(const uint32_t *in1, const uint32_t *in2, uint32_t *out, int32_t count)
+{
+    for (int32_t i = 0; i < count; ++i) {
+        sinm__v3 a = sinm__rgba_to_v3(in1[i]);
+        sinm__v3 b = sinm__rgba_to_v3(in2[i]);
+
+        // A z of 0 would be infinitely steep. Half of the smallest step above it keeps every sum valid
+        a.z = sinm__max(a.z, 0.5f);
+        b.z = sinm__max(b.z, 0.5f);
+
+        out[i] = sinm__unit_vector_to_rgba(sinm__normalized(a.x * b.z + b.x * a.z, a.y * b.z + b.y * a.z, a.z * b.z));
+    }
+}
+
+#if SINM_USE_SIMD
+static void
+sinm__blend_normals_row_simd(const uint32_t *in1, const uint32_t *in2, uint32_t *out, int32_t count)
+{
+    simd__float simd1 = simd__set1_ps(1.0f);
+    simd__float minZ = simd__set1_ps(0.5f);
+    int32_t simdCount = count - count % SINM_SIMD_WIDTH;
+
+    for (int32_t i = 0; i < simdCount; i += SINM_SIMD_WIDTH) {
+        simd__float ax, ay, az, bx, by, bz;
+        sinm__rgba_to_v3_simd(simd__loadu_ix((simd__int *)&in1[i]), &ax, &ay, &az);
+        sinm__rgba_to_v3_simd(simd__loadu_ix((simd__int *)&in2[i]), &bx, &by, &bz);
+        az = simd__max_ps(az, minZ);
+        bz = simd__max_ps(bz, minZ);
+
+        simd__float x = simd__add_ps(simd__mul_ps(ax, bz), simd__mul_ps(bx, az));
+        simd__float y = simd__add_ps(simd__mul_ps(ay, bz), simd__mul_ps(by, az));
+        simd__float z = simd__mul_ps(az, bz);
+
+        simd__float invLen = simd__div_ps(simd1, sinm__length_simd(x, y, z));
+        simd__int color = sinm__v3_to_rgba_simd(simd__mul_ps(x, invLen), simd__mul_ps(y, invLen), simd__mul_ps(z, invLen));
+        simd__storeu_ix((simd__int *)&out[i], color);
+    }
+
+    sinm__blend_normals_row(in1 + simdCount, in2 + simdCount, out + simdCount, count - simdCount);
+}
+#endif
+
+SINM_DEF void
+sinm_blend_normal_maps_buffer(const uint32_t *in1, const uint32_t *in2, uint32_t *out, int32_t w, int32_t h)
+{
+    for (int32_t y = 0; y < h; ++y) {
+        size_t row = (size_t)y * w;
+#if SINM_USE_SIMD
+        sinm__blend_normals_row_simd(in1 + row, in2 + row, out + row, w);
+#else
+        sinm__blend_normals_row(in1 + row, in2 + row, out + row, w);
+#endif
+    }
+}
+
+SINM_DEF uint32_t *
+sinm_blend_normal_maps(const uint32_t *in1, const uint32_t *in2, int32_t w, int32_t h)
+{
+    if (!sinm__valid_size(w, h)) {
+        return NULL;
+    }
+
+    uint32_t *result = (uint32_t *)SINM_MALLOC((size_t)w * h * sizeof(uint32_t));
+    if (result) {
+        sinm_blend_normal_maps_buffer(in1, in2, result, w, h);
+    }
+    return result;
 }
 
 static void
