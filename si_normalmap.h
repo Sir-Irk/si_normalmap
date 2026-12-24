@@ -26,6 +26,7 @@
  *     2.1 Only adds to 2.0. Existing calls give the same output.
  *         Added sinm_blend_normal_maps, which layers two normal maps without flattening them like sinm_composite does.
  *         Added the "kernel" option.
+ *         Added sinm_normal_map_float and versions with your own buffer, for 16 bit or float textures.
  *     2.0 Options moved into a struct. Heights are floats, so blurred slopes are smooth instead of stepped.
  *         These old calls fail to compile or link until they are updated:
  *
@@ -133,6 +134,21 @@ sinm_normal_map_from_heights_buffer(const float *heights, uint32_t *out, int32_t
 // input, but any finite values work. "heights" is not changed and the greyscale option is not used
 // Allocates nothing when "blurRadius" is below 1. Returns 1 on success and 0 if out of memory, the size is not positive
 // or the kernel is invalid
+
+SINM_DEF float *
+sinm_normal_map_float(const uint32_t *in, int32_t w, int32_t h, const sinm_options *options);
+// Same as sinm_normal_map but without rounding to 8 bits, which shows as steps in reflections on smooth surfaces
+// Each pixel is 3 floats, x y z, from -1 to 1. To store them as unsigned 16 bit, use (value + 1) * 32767.5 + 0.5
+
+SINM_DEF int
+sinm_normal_map_float_buffer(const uint32_t *in, float *out, int32_t w, int32_t h, const sinm_options *options);
+// Same as sinm_normal_map_float but takes a pre-allocated buffer of w * h * 3 floats for output
+// Returns 1 on success and 0 on failure
+
+SINM_DEF int
+sinm_normal_map_from_heights_float_buffer(const float *heights, float *out, int32_t w, int32_t h, const sinm_options *options);
+// Same as sinm_normal_map_from_heights_buffer but with the output of sinm_normal_map_float, so nothing is rounded to
+// 8 bits on the way. "out" is w * h * 3 floats and cannot overlap "heights"
 
 SINM_DEF void
 sinm_height_map_buffer(const uint32_t *in, float *heights, int32_t w, int32_t h, sinm_greyscale_type type);
@@ -403,11 +419,36 @@ sinm__v3_to_rgba_simd(simd__float x, simd__float y, simd__float z)
 }
 #endif
 
+#if SINM_USE_SIMD
+// Writes 4 vectors as x y z x y z...
+static sinm__inline void
+sinm__store_v3_x4(float *out, __m128 x, __m128 y, __m128 z)
+{
+    __m128 xy = _mm_shuffle_ps(x, y, _MM_SHUFFLE(2, 0, 2, 0)); // x0 x2 y0 y2
+    __m128 yz = _mm_shuffle_ps(y, z, _MM_SHUFFLE(3, 1, 3, 1)); // y1 y3 z1 z3
+    __m128 zx = _mm_shuffle_ps(z, x, _MM_SHUFFLE(3, 1, 2, 0)); // z0 z2 x1 x3
+    _mm_storeu_ps(out + 0, _mm_shuffle_ps(xy, zx, _MM_SHUFFLE(2, 0, 2, 0)));
+    _mm_storeu_ps(out + 4, _mm_shuffle_ps(yz, xy, _MM_SHUFFLE(3, 1, 2, 0)));
+    _mm_storeu_ps(out + 8, _mm_shuffle_ps(zx, yz, _MM_SHUFFLE(3, 1, 3, 1)));
+}
+
+static sinm__inline void
+sinm__store_v3_simd(float *out, simd__float x, simd__float y, simd__float z)
+{
+#ifdef __AVX2__
+    sinm__store_v3_x4(out, _mm256_castps256_ps128(x), _mm256_castps256_ps128(y), _mm256_castps256_ps128(z));
+    sinm__store_v3_x4(out + 12, _mm256_extractf128_ps(x, 1), _mm256_extractf128_ps(y, 1), _mm256_extractf128_ps(z, 1));
+#else
+    sinm__store_v3_x4(out, x, y, z);
+#endif
+}
+#endif
+
 // Returns 0 if the image is empty or its size in bytes does not fit in size_t
 static int
-sinm__valid_size(int32_t w, int32_t h)
+sinm__valid_size(int32_t w, int32_t h, size_t bytesPerPixel)
 {
-    return w > 0 && h > 0 && (size_t)w <= ((size_t)-1) / sizeof(uint32_t) / (size_t)h;
+    return w > 0 && h > 0 && (size_t)w <= ((size_t)-1) / bytesPerPixel / (size_t)h;
 }
 
 // "i" can be at most one image size outside of the image
@@ -625,7 +666,7 @@ sinm__box_blur_v(const float *in, float *out, int32_t w, int32_t h, int32_t r, s
 SINM_DEF int
 sinm_blur_height_map(float *heights, float *temp, int32_t w, int32_t h, float radius, sinm_edge_mode edge)
 {
-    if (!sinm__valid_size(w, h)) {
+    if (!sinm__valid_size(w, h, sizeof(uint32_t))) {
         return 0;
     }
     if (!(radius >= 1.0f)) {
@@ -704,11 +745,13 @@ sinm__get_normal_params(sinm__normal_params *out, const sinm_options *options)
 }
 
 // Does the pixels from "xs" to "xe" of a row. "row0" is the row above and "row2" the row below.
+// Writes to "vectors" as 3 floats per pixel, or to "colors" when "vectors" is NULL.
 static void
 sinm__normals_row(const float *row0,
                   const float *row1,
                   const float *row2,
-                  uint32_t *out,
+                  uint32_t *colors,
+                  float *vectors,
                   int32_t xs,
                   int32_t xe,
                   int32_t w,
@@ -729,7 +772,14 @@ sinm__normals_row(const float *row0,
         // A normal leans away from the higher side
         float nx = (left - right) * params->scale;
         float ny = (top - bottom) * params->scale * params->yDir;
-        out[x] = sinm__unit_vector_to_rgba(sinm__normalized(nx, ny, 1.0f));
+        sinm__v3 normal = sinm__normalized(nx, ny, 1.0f);
+        if (vectors) {
+            vectors[(size_t)x * 3 + 0] = normal.x;
+            vectors[(size_t)x * 3 + 1] = normal.y;
+            vectors[(size_t)x * 3 + 2] = normal.z;
+        } else {
+            colors[x] = sinm__unit_vector_to_rgba(normal);
+        }
     }
 }
 
@@ -739,7 +789,8 @@ static int32_t
 sinm__normals_row_simd(const float *row0,
                        const float *row1,
                        const float *row2,
-                       uint32_t *out,
+                       uint32_t *colors,
+                       float *vectors,
                        int32_t w,
                        const sinm__normal_params *params)
 {
@@ -770,8 +821,13 @@ sinm__normals_row_simd(const float *row0,
         simd__float ny = simd__mul_ps(simd__mul_ps(simd__sub_ps(top, bottom), scale), yDir);
 
         simd__float invLen = simd__div_ps(simd1, sinm__length_simd(nx, ny, simd1));
-        simd__int color = sinm__v3_to_rgba_simd(simd__mul_ps(nx, invLen), simd__mul_ps(ny, invLen), invLen);
-        simd__storeu_ix((simd__int *)&out[x], color);
+        nx = simd__mul_ps(nx, invLen);
+        ny = simd__mul_ps(ny, invLen);
+        if (vectors) {
+            sinm__store_v3_simd(&vectors[(size_t)x * 3], nx, ny, invLen);
+        } else {
+            simd__storeu_ix((simd__int *)&colors[x], sinm__v3_to_rgba_simd(nx, ny, invLen));
+        }
     }
 
     return xEnd;
@@ -779,20 +835,26 @@ sinm__normals_row_simd(const float *row0,
 #endif
 
 static void
-sinm__heights_to_normals(const float *heights, uint32_t *out, int32_t w, int32_t h, const sinm__normal_params *params)
+sinm__heights_to_normals(const float *heights,
+                         uint32_t *colors,
+                         float *vectors,
+                         int32_t w,
+                         int32_t h,
+                         const sinm__normal_params *params)
 {
     for (int32_t y = 0; y < h; ++y) {
         const float *row0 = heights + (size_t)sinm__edge_index(y - 1, h, params->edge) * w;
         const float *row1 = heights + (size_t)y * w;
         const float *row2 = heights + (size_t)sinm__edge_index(y + 1, h, params->edge) * w;
-        uint32_t *outRow = out + (size_t)y * w;
+        uint32_t *colorRow = vectors ? NULL : colors + (size_t)y * w;
+        float *vectorRow = vectors ? vectors + (size_t)y * w * 3 : NULL;
         int32_t x = 0;
 #if SINM_USE_SIMD
         // The border columns read past the edge, so they are left to the scalar version along with any remainder.
-        x = sinm__normals_row_simd(row0, row1, row2, outRow, w, params);
-        sinm__normals_row(row0, row1, row2, outRow, 0, 1, w, params);
+        x = sinm__normals_row_simd(row0, row1, row2, colorRow, vectorRow, w, params);
+        sinm__normals_row(row0, row1, row2, colorRow, vectorRow, 0, 1, w, params);
 #endif
-        sinm__normals_row(row0, row1, row2, outRow, x, w, w, params);
+        sinm__normals_row(row0, row1, row2, colorRow, vectorRow, x, w, w, params);
     }
 }
 
@@ -908,7 +970,7 @@ sinm_blend_normal_maps_buffer(const uint32_t *in1, const uint32_t *in2, uint32_t
 SINM_DEF uint32_t *
 sinm_blend_normal_maps(const uint32_t *in1, const uint32_t *in2, int32_t w, int32_t h)
 {
-    if (!sinm__valid_size(w, h)) {
+    if (!sinm__valid_size(w, h, sizeof(uint32_t))) {
         return NULL;
     }
 
@@ -1133,8 +1195,8 @@ sinm_default_options(void)
     return result;
 }
 
-SINM_DEF int
-sinm_normal_map_from_heights_buffer(const float *heights, uint32_t *out, int32_t w, int32_t h, const sinm_options *options)
+static int
+sinm__normal_map_from_heights(const float *heights, uint32_t *colors, float *vectors, int32_t w, int32_t h, const sinm_options *options)
 {
     sinm_options defaults = sinm_default_options();
     if (!options) {
@@ -1142,12 +1204,13 @@ sinm_normal_map_from_heights_buffer(const float *heights, uint32_t *out, int32_t
     }
 
     sinm__normal_params params;
-    if (!sinm__valid_size(w, h) || !sinm__get_normal_params(&params, options)) {
+    size_t bytesPerPixel = vectors ? sizeof(float) * 3 : sizeof(uint32_t);
+    if (!sinm__valid_size(w, h, bytesPerPixel) || !sinm__get_normal_params(&params, options)) {
         return 0;
     }
 
     if (!(options->blurRadius >= 1.0f)) {
-        sinm__heights_to_normals(heights, out, w, h, &params);
+        sinm__heights_to_normals(heights, colors, vectors, w, h, &params);
         return 1;
     }
 
@@ -1160,14 +1223,14 @@ sinm_normal_map_from_heights_buffer(const float *heights, uint32_t *out, int32_t
     memcpy(blurred, heights, size);
     int result = sinm_blur_height_map(blurred, NULL, w, h, options->blurRadius, options->edge);
     if (result) {
-        sinm__heights_to_normals(blurred, out, w, h, &params);
+        sinm__heights_to_normals(blurred, colors, vectors, w, h, &params);
     }
     SINM_FREE(blurred);
     return result;
 }
 
-SINM_DEF int
-sinm_normal_map_buffer(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, const sinm_options *options)
+static int
+sinm__normal_map(const uint32_t *in, uint32_t *colors, float *vectors, int32_t w, int32_t h, const sinm_options *options)
 {
     sinm_options defaults = sinm_default_options();
     if (!options) {
@@ -1175,7 +1238,8 @@ sinm_normal_map_buffer(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, 
     }
 
     sinm__normal_params params;
-    if (!sinm__valid_size(w, h) || !sinm__get_normal_params(&params, options)) {
+    size_t bytesPerPixel = vectors ? sizeof(float) * 3 : sizeof(uint32_t);
+    if (!sinm__valid_size(w, h, bytesPerPixel) || !sinm__get_normal_params(&params, options)) {
         return 0;
     }
     if ((int)options->greyscale < 0 || options->greyscale >= sinm_greyscale_count) {
@@ -1190,21 +1254,60 @@ sinm_normal_map_buffer(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, 
     sinm_height_map_buffer(in, heights, w, h, options->greyscale);
     int result = sinm_blur_height_map(heights, NULL, w, h, options->blurRadius, options->edge);
     if (result) {
-        sinm__heights_to_normals(heights, out, w, h, &params);
+        sinm__heights_to_normals(heights, colors, vectors, w, h, &params);
     }
     SINM_FREE(heights);
     return result;
 }
 
+SINM_DEF int
+sinm_normal_map_from_heights_buffer(const float *heights, uint32_t *out, int32_t w, int32_t h, const sinm_options *options)
+{
+    return sinm__normal_map_from_heights(heights, out, NULL, w, h, options);
+}
+
+SINM_DEF int
+sinm_normal_map_from_heights_float_buffer(const float *heights, float *out, int32_t w, int32_t h, const sinm_options *options)
+{
+    return sinm__normal_map_from_heights(heights, NULL, out, w, h, options);
+}
+
+SINM_DEF int
+sinm_normal_map_buffer(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, const sinm_options *options)
+{
+    return sinm__normal_map(in, out, NULL, w, h, options);
+}
+
+SINM_DEF int
+sinm_normal_map_float_buffer(const uint32_t *in, float *out, int32_t w, int32_t h, const sinm_options *options)
+{
+    return sinm__normal_map(in, NULL, out, w, h, options);
+}
+
 SINM_DEF uint32_t *
 sinm_normal_map(const uint32_t *in, int32_t w, int32_t h, const sinm_options *options)
 {
-    if (!sinm__valid_size(w, h)) {
+    if (!sinm__valid_size(w, h, sizeof(uint32_t))) {
         return NULL;
     }
 
     uint32_t *result = (uint32_t *)SINM_MALLOC((size_t)w * h * sizeof(uint32_t));
     if (result && !sinm_normal_map_buffer(in, result, w, h, options)) {
+        SINM_FREE(result);
+        result = NULL;
+    }
+    return result;
+}
+
+SINM_DEF float *
+sinm_normal_map_float(const uint32_t *in, int32_t w, int32_t h, const sinm_options *options)
+{
+    if (!sinm__valid_size(w, h, sizeof(float) * 3)) {
+        return NULL;
+    }
+
+    float *result = (float *)SINM_MALLOC((size_t)w * h * sizeof(float) * 3);
+    if (result && !sinm_normal_map_float_buffer(in, result, w, h, options)) {
         SINM_FREE(result);
         result = NULL;
     }
