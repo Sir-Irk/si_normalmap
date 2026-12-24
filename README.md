@@ -8,6 +8,7 @@ A small normal map generator in a single C header. Give it an image or a height 
 
 - Runs on the CPU and only needs the C standard library
 - Works from color images, or from float heights for 16 bit and generated height maps
+- Writes 8 bit colors, or floats for 16 bit and float textures
 - Gaussian blur to smooth out noise or bring out larger shapes
 - Wrapping edges for textures that tile
 - Layers fine and broad detail by blending normal maps
@@ -116,6 +117,20 @@ The rings at the top were made this way, from a generated weave:
 | Heights | Normal map |
 | --- | --- |
 | ![Weave height map](examples/weave_height.png) | ![Weave normal map](examples/weave_normal.png) |
+
+## Float output
+
+8 bit normal maps can also leave steps, which show up in reflections on smooth, shiny surfaces. `sinm_normal_map_float` skips the rounding and returns three floats per pixel: x, y and z from -1 to 1. To store them as 16 bit:
+
+```C
+float *normals = sinm_normal_map_float(pixels, w, h, &options);
+uint16_t *rgb = (uint16_t *)malloc(sizeof(uint16_t) * 3 * w * h);
+for (int i = 0; i < w * h * 3; ++i) {
+    rgb[i] = (uint16_t)((normals[i] + 1.0f) * 32767.5f + 0.5f);
+}
+```
+
+Use `sinm_normal_map_from_heights_float_buffer` if you start from float heights. `stb_image_write` can't save 16 bit PNGs, so you need another library for that.
 
 Every function is documented at the top of [si_normalmap.h](si_normalmap.h), including versions that write to your own buffer and how to replace `malloc`.
 
