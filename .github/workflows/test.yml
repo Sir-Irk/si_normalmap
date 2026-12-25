@@ -1,0 +1,63 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Standard runners are free for public repositories. Larger ones are not.
+jobs:
+  msvc:
+    name: MSVC ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: windows-latest, avx2: /arch:AVX2 }
+          - { arch: x86, os: windows-latest, avx2: /arch:AVX2 }
+          - { arch: arm64, os: windows-11-arm, avx2: "" }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and run as C and C++, with SIMD, AVX2 and scalar code
+        shell: cmd
+        run: |
+          set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
+          for /f "usebackq delims=" %%i in (`vswhere -latest -products * -property installationPath`) do set "vs=%%i"
+          call "%vs%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }}
+          for %%l in (/TC /TP) do (
+            for %%f in ("" ${{ matrix.avx2 }} "/DSINM_USE_SIMD=0") do (
+              echo --- cl %%l %%~f
+              cl /nologo /O2 /W3 %%l %%~f tests\test.c /Fe:test.exe || exit /b 1
+              .\test.exe || exit /b 1
+            )
+          )
+
+  linux:
+    name: GCC and Clang
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # GCC on this runner turns on AVX2 by default. -march=x86-64 goes back to SSE2.
+      - name: Build and run as C and C++, with SIMD, AVX2 and scalar code
+        run: |
+          for cc in "gcc -std=c99" "clang -std=c99" "g++ -std=c++11 -x c++" "clang++ -std=c++11 -x c++"; do
+            for flags in -march=x86-64 -mavx2 -DSINM_USE_SIMD=0; do
+              echo "--- $cc $flags"
+              $cc -O2 -Wall -Wextra $flags tests/test.c -o test -lm
+              ./test
+            done
+          done
+      - name: Run with the address and undefined behavior sanitizers
+        run: |
+          for flags in -march=x86-64 -mavx2 -DSINM_USE_SIMD=0; do
+            echo "--- gcc $flags"
+            gcc -std=c99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $flags tests/test.c -o test -lm
+            ./test
+          done
