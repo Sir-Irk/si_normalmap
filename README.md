@@ -62,7 +62,7 @@ Start from `sinm_default_options()` and change what you need, or pass `NULL` to 
 | `scale` | `1` | Strength. Positive raises bright areas, negative sinks them |
 | `blurRadius` | `0` | Blur before generating normals. Below 1 is off |
 | `greyscale` | `sinm_greyscale_luminance` | How color becomes height: `luminance`, `average`, `lightness`, or `none` if the image is already grey |
-| `edge` | `sinm_edge_clamp` | Use `sinm_edge_wrap` for textures that tile |
+| `edge` | `sinm_edge_clamp` | Sets the texture wrapping mode. Use `sinm_edge_wrap` for textures that tile |
 | `kernel` | `sinm_kernel_sobel` | How slopes are measured. `sinm_kernel_scharr` follows diagonals and curves more evenly. `sinm_kernel_central` is the sharpest, but shows noise, so it suits clean height maps |
 | `flipY` | `0` | Green points down the image by default (DirectX style). Set to 1 for up (OpenGL style) |
 
