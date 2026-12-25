@@ -141,3 +141,7 @@ Version 2.0 changes the API, so old calls won't build until you update them. The
 ## Why no GPU version?
 
 I don't want the library tied to a specific graphics API, or bloated by supporting several of them, so this header stays CPU only.
+
+## License
+
+[MIT](LICENSE)
