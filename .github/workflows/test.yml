@@ -37,6 +37,18 @@ jobs:
               .\test.exe || exit /b 1
             )
           )
+      # The runners have no GPU, so this mostly checks that the GPU version builds and fails cleanly
+      - name: Build and run the GPU version as C and C++
+        shell: cmd
+        run: |
+          set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
+          for /f "usebackq delims=" %%i in (`vswhere -latest -products * -property installationPath`) do set "vs=%%i"
+          call "%vs%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }}
+          for %%l in (/TC /TP) do (
+            echo --- cl %%l
+            cl /nologo /O2 /W3 %%l tests\test_gpu.c /Fe:test_gpu.exe /link user32.lib gdi32.lib opengl32.lib || exit /b 1
+            .\test_gpu.exe || exit /b 1
+          )
 
   linux:
     name: GCC and Clang
@@ -60,4 +72,29 @@ jobs:
             echo "--- gcc $flags"
             gcc -std=c99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $flags tests/test.c -o test -lm
             ./test
+          done
+
+  gpu:
+    name: GPU version on a software driver
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Mesa
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libegl-dev libegl1 libegl-mesa0 libgl1-mesa-dri
+      - name: Check the ways to include the headers
+        run: |
+          for cc in "gcc -std=c99" "clang -std=c99" "g++ -std=c++11 -x c++" "clang++ -std=c++11 -x c++"; do
+            CC="$cc" sh tests/includes.sh
+          done
+      - name: Compare the GPU version with the CPU version
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+        run: |
+          for cc in "gcc -std=c99" "clang -std=c99" "g++ -std=c++11 -x c++" "clang++ -std=c++11 -x c++"; do
+            echo "--- $cc"
+            $cc -O2 -Wall -Wextra tests/test_gpu.c -o test_gpu -lEGL -lm
+            ./test_gpu need-gpu
           done
