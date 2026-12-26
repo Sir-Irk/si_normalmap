@@ -13,6 +13,7 @@ A small normal map generator in a single C header. Give it an image or a height 
 - Wrapping edges for textures that tile
 - Layers fine and broad detail by blending normal maps
 - Uses SSE2 or AVX2 on x86, with a scalar fallback everywhere else
+- Has an optional [GPU version](#gpu-version) in its own header, fast enough to change options live
 
 ## Basic use
 
@@ -132,15 +133,48 @@ for (int i = 0; i < w * h * 3; ++i) {
 
 Use `sinm_normal_map_from_heights_float_buffer` if you start from float heights. `stb_image_write` can't save 16 bit PNGs, so you need another library for that.
 
-Every function is documented at the top of [si_normalmap.h](si_normalmap.h), including versions that write to your own buffer and how to replace `malloc`.
+Every function is documented at the top of [si_normalmap.h](si_normalmap.h) and [si_normalmap_gpu.h](si_normalmap_gpu.h), including versions that write to your own buffer and how to replace `malloc`.
+
+## GPU version
+
+`si_normalmap_gpu.h` makes the same normal maps with OpenGL 4.3 compute shaders. It is a separate header, so `si_normalmap.h` stays CPU only and isn't tied to a graphics API. The options are the same, and the results are normally within 1 out of 255 of the CPU version.
+
+Copy both headers into your project, and include this one:
+
+```C
+#define SI_NORMALMAP_GPU_IMPLEMENTATION // In one file only. Also turns on the implementation of si_normalmap.h
+#include "si_normalmap_gpu.h"
+
+// With an OpenGL 4.3 context current. This is for GLFW, and other libraries have a function like it
+const char *error;
+sinm_gpu *gpu = sinm_gpu_create((sinm_gpu_loader)glfwGetProcAddress, &error);
+if (!gpu) printf("%s\n", error);
+
+// Write to memory, like sinm_normal_map
+uint32_t *normals = sinm_gpu_normal_map(gpu, pixels, w, h, &options);
+
+// Or write to your own texture. Call the second line again whenever the options change
+sinm_gpu_set_image(gpu, pixels, w, h, sinm_greyscale_luminance);
+sinm_gpu_normal_map_texture(gpu, texture, &options);
+```
+
+The texture can be `GL_RGBA8`, `GL_RGBA16`, `GL_RGBA16F` or `GL_RGBA32F`. `sinm_gpu_blend_normal_maps_texture`, `sinm_gpu_composite_texture` and `sinm_gpu_normalize_texture` work on textures too.
+
+There is nothing extra to link. If the linker says that functions like `sinm_normal_map` are defined more than once, remove `SI_NORMALMAP_IMPLEMENTATION` from your other file. macOS stops at OpenGL 4.1, so use the CPU version there.
+
+These are times for a 2048x2048 image, on one core of a Ryzen 5 5600X and on a Radeon RX 6800 XT:
+
+| | CPU, SSE2 | CPU, AVX2 | GPU, to memory | GPU, to a texture |
+| --- | --- | --- | --- | --- |
+| No blur | 15 ms | 11 ms | 4 ms | 0.2 ms |
+| `blurRadius` 8 | 46 ms | 41 ms | 5 ms | 1.3 ms |
+| Blend two maps | 7 ms | 4 ms | | 0.2 ms |
+
+Copying takes most of the time when the result goes to memory. For float output without a blur, the CPU version is quicker.
 
 ## Upgrading from 1.x
 
 Version 2.0 changes the API, so old calls won't build until you update them. The changelog at the top of the header shows each old call next to its replacement. A positive `scale` now raises bright areas instead of sinking them, so negate it to keep the old look.
-
-## Why no GPU version?
-
-A gpu version called si_normalmap_gpu.h will be added in the near future. It's mostly done but not ready for release
 
 ## License
 
