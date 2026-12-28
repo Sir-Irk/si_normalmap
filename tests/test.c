@@ -141,13 +141,11 @@ check_images(int32_t w, int32_t h)
             expected[i] = (uint32_t)(grey + 0.5) * 0x010101u | 255u << 24;
         }
         expect(bad == 0, "height map");
-        if (type != sinm_greyscale_none) {
-            sinm_greyscale_buffer(in, out, w, h, type);
-            compare("greyscale", out, expected, w, h);
-            memcpy(out, in, size);
-            sinm_greyscale_buffer(out, out, w, h, type);
-            compare("greyscale in place", out, expected, w, h);
-        }
+        sinm_greyscale_buffer(in, out, w, h, type);
+        compare("greyscale", out, expected, w, h);
+        memcpy(out, in, size);
+        sinm_greyscale_buffer(out, out, w, h, type);
+        compare("greyscale in place", out, expected, w, h);
     }
 
     // Weights of the middle and the side pixels, which add up to 4 so that every kernel gives the same strength
@@ -303,6 +301,22 @@ check_blur_precision(void)
     free(heights);
 }
 
+// compare() allows a difference of 1, which would hide luminance being cut off instead of rounded.
+static void
+check_luminance_rounding(void)
+{
+    uint32_t reds[256], out[256];
+    int32_t bad = 0;
+    for (uint32_t i = 0; i < 256; ++i) reds[i] = i | 255u << 24;
+    // One pixel at a time only uses the scalar code
+    for (int32_t i = 0; i < 256; ++i) sinm_greyscale_buffer(&reds[i], &out[i], 1, 1, sinm_greyscale_luminance);
+    for (int32_t i = 0; i < 256; ++i) {
+        // 0.21 * 50, 150 and 250 land on a half, which may round either way
+        if (i % 100 != 50) bad += channel(out[i], 0) != (int32_t)(0.21 * i + 0.5);
+    }
+    expect(bad == 0, "luminance rounds to nearest");
+}
+
 static void
 check_failures(void)
 {
@@ -339,6 +353,7 @@ main(void)
     }
     check_blur(1100, 3); // wider than the strips of the vertical blur
     check_blur_precision();
+    check_luminance_rounding();
     check_failures();
 
 #if SINM_USE_SIMD

@@ -61,6 +61,7 @@
 
 #include <assert.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,7 +164,7 @@ sinm_blur_height_map(float *heights, float *temp, int32_t w, int32_t h, float ra
 SINM_DEF void
 sinm_greyscale_buffer(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, sinm_greyscale_type type);
 // Converts values in "in" to greyscale using either the
-// lightness, average or luminance methods
+// lightness, average or luminance methods. sinm_greyscale_none copies the red channel to green and blue
 // Result can be produced in-place if "in" and "out" are the same buffers
 
 SINM_DEF void
@@ -365,7 +366,13 @@ sinm__luminance(uint32_t r, uint32_t g, uint32_t b)
     float sum = 0.21f * r + (0.72f * g + 0.07f * b);
     // Floats have no fraction bits from 2^23 up, so adding it rounds to nearest with halves to even, like cvtps.
     // This is much faster than calling lrintf. With -ffast-math it may truncate instead.
+#if (defined(__i386__) || defined(__x86_64__)) && !defined(__SSE_MATH__)
+    // x87 math keeps the fraction bits unless the sum goes through memory. GCC does this on 32 bit x86 without SSE
+    volatile float rounded = sum + 8388608.0f;
+    return (uint32_t)(rounded - 8388608.0f);
+#else
     return (uint32_t)((sum + 8388608.0f) - 8388608.0f);
+#endif
 }
 
 sinm__inline static uint32_t
@@ -862,7 +869,8 @@ static void
 sinm__normalize(uint32_t *in, int32_t w, int32_t h, float scale, int flipY)
 {
     float yDir = (flipY) ? -1.0f : 1.0f;
-    for (int32_t i = 0; i < w * h; ++i) {
+    ptrdiff_t count = (ptrdiff_t)w * h;
+    for (ptrdiff_t i = 0; i < count; ++i) {
         sinm__v3 v = sinm__rgba_to_v3(in[i]);
         in[i] = sinm__unit_vector_to_rgba(sinm__normalized(v.x * scale, v.y * scale * yDir, v.z));
     }
@@ -872,13 +880,13 @@ sinm__normalize(uint32_t *in, int32_t w, int32_t h, float scale, int flipY)
 static void
 sinm__normalize_simd(uint32_t *in, int32_t w, int32_t h, float scale, int flipY)
 {
-    int32_t count = w * h;
-    int32_t remainder = count % SINM_SIMD_WIDTH;
+    ptrdiff_t count = (ptrdiff_t)w * h;
+    int32_t remainder = (int32_t)(count % SINM_SIMD_WIDTH);
     uint32_t *offset_in = in + (count - remainder);
     simd__float simdScale = simd__set1_ps(scale);
     simd__float simdFlipY = simd__set1_ps((flipY) ? -1.0f : 1.0f);
     simd__float minLen = simd__set1_ps(1e-04f);
-    for (int32_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
+    for (ptrdiff_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
         simd__int pixel = simd__loadu_ix((simd__int *)&in[i]);
         simd__float x, y, z;
         sinm__rgba_to_v3_simd(pixel, &x, &y, &z);
@@ -984,7 +992,8 @@ sinm_blend_normal_maps(const uint32_t *in1, const uint32_t *in2, int32_t w, int3
 static void
 sinm__composite(const uint32_t *in1, const uint32_t *in2, uint32_t *out, int32_t w, int32_t h)
 {
-    for (int32_t i = 0; i < w * h; ++i) {
+    ptrdiff_t count = (ptrdiff_t)w * h;
+    for (ptrdiff_t i = 0; i < count; ++i) {
         uint32_t c1 = in1[i];
         uint32_t c2 = in2[i];
         uint32_t r1 = c1 & 0xFFu;
@@ -1006,12 +1015,12 @@ sinm__composite_simd(const uint32_t *in1, const uint32_t *in2, uint32_t *out, in
 {
     simd__int ff = simd__set1_epi32(0xFF);
     simd__int alpha = simd__slli_epi32(ff, 24);
-    int32_t count = w * h;
-    int32_t remainder = count % SINM_SIMD_WIDTH;
+    ptrdiff_t count = (ptrdiff_t)w * h;
+    int32_t remainder = (int32_t)(count % SINM_SIMD_WIDTH);
     const uint32_t *offset_in1 = in1 + (count - remainder);
     const uint32_t *offset_in2 = in2 + (count - remainder);
     uint32_t *offset_out = out + (count - remainder);
-    for (int32_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
+    for (ptrdiff_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
         simd__int c1 = simd__loadu_ix((simd__int *)&in1[i]);
         simd__int c2 = simd__loadu_ix((simd__int *)&in2[i]);
 
@@ -1058,10 +1067,16 @@ sinm_composite(const uint32_t *in1, const uint32_t *in2, int32_t w, int32_t h)
 static void
 sinm__greyscale(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, sinm_greyscale_type type)
 {
-    int32_t count = w * h;
+    ptrdiff_t count = (ptrdiff_t)w * h;
     switch (type) {
+        case sinm_greyscale_none: {
+            for (ptrdiff_t i = 0; i < count; ++i) {
+                out[i] = sinm__greyscale_from_byte(in[i] & 0xFFu);
+            }
+        } break;
+
         case sinm_greyscale_lightness: {
-            for (int32_t i = 0; i < count; ++i) {
+            for (ptrdiff_t i = 0; i < count; ++i) {
                 uint32_t c = in[i];
                 uint32_t l = sinm__lightness_average(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu);
                 out[i] = sinm__greyscale_from_byte(l);
@@ -1069,7 +1084,7 @@ sinm__greyscale(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, sinm_gr
         } break;
 
         case sinm_greyscale_average: {
-            for (int32_t i = 0; i < count; ++i) {
+            for (ptrdiff_t i = 0; i < count; ++i) {
                 uint32_t c = in[i];
                 uint32_t l = sinm__average(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu);
                 out[i] = sinm__greyscale_from_byte(l);
@@ -1077,7 +1092,7 @@ sinm__greyscale(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, sinm_gr
         } break;
 
         case sinm_greyscale_luminance: {
-            for (int32_t i = 0; i < count; ++i) {
+            for (ptrdiff_t i = 0; i < count; ++i) {
                 uint32_t c = in[i];
                 uint32_t l = sinm__luminance(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu);
                 out[i] = sinm__greyscale_from_byte(l);
@@ -1099,14 +1114,23 @@ sinm__simd_greyscale(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, si
     simd__int blueMask = simd__set1_epi32(0xFF0000u);
     simd__int alpha = simd__set1_epi32(0xFF000000u);
 
-    int32_t count = w * h;
-    int32_t remainder = count % SINM_SIMD_WIDTH;
+    ptrdiff_t count = (ptrdiff_t)w * h;
+    int32_t remainder = (int32_t)(count % SINM_SIMD_WIDTH);
     const uint32_t *offset_in = in + (count - remainder);
     uint32_t *offset_out = out + (count - remainder);
 
     switch (type) {
+        case sinm_greyscale_none: {
+            for (ptrdiff_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
+                simd__int r = simd__and_ix(simd__loadu_ix((simd__int *)&in[i]), redMask);
+                r = simd__or_ix(simd__slli_epi32(r, 16), simd__or_ix(simd__slli_epi32(r, 8), simd__or_ix(r, alpha)));
+
+                simd__storeu_ix((simd__int *)&out[i], r);
+            }
+        } break;
+
         case sinm_greyscale_lightness: {
-            for (int32_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
+            for (ptrdiff_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
                 simd__int c = simd__loadu_ix((simd__int *)&in[i]);
                 simd__int r = simd__and_ix(c, redMask);
                 simd__int g = simd__srli_epi32(simd__and_ix(c, greenMask), 8);
@@ -1124,7 +1148,7 @@ sinm__simd_greyscale(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, si
 
         case sinm_greyscale_average: {
             simd__float inverse3 = simd__set1_ps(1.0f / 3.0f);
-            for (int32_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
+            for (ptrdiff_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
                 simd__int c = simd__loadu_ix((simd__int *)&in[i]);
                 simd__int r = simd__and_ix(c, redMask);
                 simd__int g = simd__srli_epi32(simd__and_ix(c, greenMask), 8);
@@ -1143,7 +1167,7 @@ sinm__simd_greyscale(const uint32_t *in, uint32_t *out, int32_t w, int32_t h, si
             simd__float gBias = simd__set1_ps(0.72f);
             simd__float bBias = simd__set1_ps(0.07f);
 
-            for (int32_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
+            for (ptrdiff_t i = 0; i < count - remainder; i += SINM_SIMD_WIDTH) {
                 simd__int c = simd__loadu_ix((simd__int *)&in[i]);
                 simd__float r = simd__cvtepi32_ps(simd__and_ix(c, redMask));
                 simd__float g = simd__cvtepi32_ps(simd__srli_epi32(simd__and_ix(c, greenMask), 8));
